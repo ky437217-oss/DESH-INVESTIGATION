@@ -90,79 +90,104 @@ export default {
 
     if (url.pathname === "/api/image") {
       const target = url.searchParams.get("url");
+      if (!target) return fallbackImage();
 
-      if (!target) {
-        return fallbackImage();
-      }
+      const allowedHosts = [
+        "images.unsplash.com",
+        "images.pexels.com",
+        "cdn.pixabay.com",
+        "i.ytimg.com",
+        "yt3.ggpht.com",
+        "lh3.googleusercontent.com",
+        "pbs.twimg.com",
+        "static.toiimg.com",
+        "images.indianexpress.com",
+        "images.hindustantimes.com",
+        "images.news18.com",
+        "images.ndtv.com",
+        "images.amarujala.com",
+        "images.jagran.com",
+        "img.etimg.com"
+      ];
+      const isAllowed = candidate =>
+        ["https:"].includes(candidate.protocol) &&
+        !candidate.username &&
+        !candidate.password &&
+        allowedHosts.some(host =>
+          candidate.hostname === host ||
+          candidate.hostname.endsWith("." + host)
+        );
 
       let imageUrl;
-
       try {
         imageUrl = new URL(target);
       } catch {
         return fallbackImage();
       }
-
-      if (!["http:", "https:"].includes(imageUrl.protocol)) {
-        return fallbackImage();
-      }
+      if (!isAllowed(imageUrl)) return fallbackImage();
 
       try {
-        const response = await fetch(imageUrl.toString(), {
-          redirect: "follow",
+        let response;
+        for (let redirects = 0; redirects <= 3; redirects += 1) {
+          response = await fetch(imageUrl.toString(), {
+            redirect: "manual",
+            headers: {
+              "Accept": "image/avif,image/webp,image/apng,image/*"
+            },
+            cf: { cacheTtl: 3600, cacheEverything: true }
+          });
+
+          if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          const location = response.headers.get("location");
+          if (!location || redirects === 3) return fallbackImage();
+
+          imageUrl = new URL(location, imageUrl);
+          if (!isAllowed(imageUrl)) return fallbackImage();
+        }
+
+        if (!response?.ok) return fallbackImage();
+
+        const contentType = response.headers.get("content-type") || "";
+        if (!contentType.toLowerCase().startsWith("image/")) {
+          return fallbackImage();
+        }
+
+        const declaredLength = Number(response.headers.get("content-length") || 0);
+        const maxBytes = 5 * 1024 * 1024;
+        if (declaredLength > maxBytes || !response.body) {
+          return fallbackImage();
+        }
+
+        const reader = response.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            return fallbackImage();
+          }
+          chunks.push(value);
+        }
+
+        const bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+
+        return new Response(bytes, {
+          status: 200,
           headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/154 Safari/537.36",
-            "Accept":
-              "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-          },
-          cf: {
-            cacheTtl: 3600,
-            cacheEverything: true
+            "content-type": contentType,
+            "cache-control": "public, max-age=3600, s-maxage=3600",
+            "x-content-type-options": "nosniff",
+            "access-control-allow-origin": "*"
           }
         });
-
-        if (!response.ok) {
-          return fallbackImage();
-        }
-
-        const contentType =
-          response.headers.get("content-type") || "";
-
-        const type = contentType.toLowerCase();
-
-        const isImage =
-          type.startsWith("image/") ||
-          type.includes("octet-stream");
-
-        if (!isImage) {
-          return fallbackImage();
-        }
-
-        const headers = new Headers();
-
-        headers.set(
-          "content-type",
-          type.includes("octet-stream")
-            ? "image/jpeg"
-            : contentType
-        );
-
-        headers.set(
-          "cache-control",
-          "public, max-age=3600, s-maxage=3600"
-        );
-
-        headers.set(
-          "access-control-allow-origin",
-          "*"
-        );
-
-        return new Response(response.body, {
-          status: 200,
-          headers
-        });
-
       } catch {
         return fallbackImage();
       }
